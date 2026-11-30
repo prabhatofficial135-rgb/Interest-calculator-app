@@ -105,7 +105,7 @@ jobs:
           } 2>&1 | tee ci/perm.txt
       - name: flutter build apk --release
         id: apk
-        if: steps.proj.outputs.exists == 'true' && steps.gen.outcome == 'success' && vars.SKIP_APK != 'true'
+        if: steps.proj.outputs.exists == 'true' && steps.gen.outcome == 'success' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[apk]'))
         continue-on-error: true
         run: |
           set -o pipefail
