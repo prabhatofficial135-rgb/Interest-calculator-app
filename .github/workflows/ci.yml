@@ -63,6 +63,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: subosito/flutter-action@v2
         if: steps.proj.outputs.exists == 'true'
         with:
@@ -75,7 +76,7 @@ jobs:
           set -o pipefail
           mkdir -p ci
           flutter --version 2>&1 | tee ci/version.txt
-          (flutter pub get && dart run build_runner build --delete-conflicting-outputs) 2>&1 | tee ci/gen.txt
+          (flutter pub get && dart run build_runner build) 2>&1 | tee ci/gen.txt
       - name: flutter analyze
         id: analyze
         if: steps.proj.outputs.exists == 'true' && steps.gen.outcome == 'success'
