@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+jobs:
+  scaffold:
+    # Reference scaffold + resolved package versions (artifact only; nothing is committed by CI).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter --version
+      - name: flutter create (reference scaffold)
+        run: |
+          flutter create --org com.byajbook --platforms android --project-name byaj_book /tmp/scaffold
+          cd /tmp/scaffold
+          flutter pub add drift sqlite3_flutter_libs path_provider flutter_riverpod intl pdf printing share_plus url_launcher local_auth flutter_secure_storage file_picker
+          flutter pub add dev:drift_dev dev:build_runner
+          rm -rf build .dart_tool
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scaffold
+          path: /tmp/scaffold
+          include-hidden-files: true
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check project exists
+        id: proj
+        run: |
+          if [ -f pubspec.yaml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-java@v4
+        if: steps.proj.outputs.exists == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        if: steps.proj.outputs.exists == 'true'
+        with:
+          channel: stable
+          cache: true
+      - name: flutter pub get
+        if: steps.proj.outputs.exists == 'true'
+        run: flutter --version && flutter pub get
+      - name: build_runner (drift codegen)
+        if: steps.proj.outputs.exists == 'true'
+        run: dart run build_runner build --delete-conflicting-outputs
+      - name: flutter analyze
+        if: steps.proj.outputs.exists == 'true'
+        run: flutter analyze
+      - name: flutter test
+        if: steps.proj.outputs.exists == 'true' && always()
+        run: flutter test --reporter expanded
+      - name: INTERNET permission check
+        if: steps.proj.outputs.exists == 'true' && hashFiles('android/app/src/main/AndroidManifest.xml') != ''
+        run: |
+          if grep -rn "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then
+            echo "INTERNET permission found in main manifest"; exit 1
+          fi
+          echo "OK: no INTERNET permission in main manifest"
+      - name: flutter build apk --release
+        if: steps.proj.outputs.exists == 'true' && hashFiles('android/app/build.gradle*') != ''
+        run: flutter build apk --release
+      - name: Verify merged release manifest has no INTERNET
+        if: steps.proj.outputs.exists == 'true' && hashFiles('android/app/build.gradle*') != ''
+        run: |
+          M=$(find build/app/intermediates -path "*release*" -name AndroidManifest.xml | grep -i merged | head -1)
+          echo "merged manifest: $M"
+          if grep -n "android.permission.INTERNET" "$M"; then echo "INTERNET present in merged release manifest"; exit 1; fi
+          echo "OK: merged release manifest has no INTERNET permission"
+      - uses: actions/upload-artifact@v4
+        if: steps.proj.outputs.exists == 'true' && hashFiles('build/app/outputs/flutter-apk/app-release.apk') != ''
+        with:
+          name: app-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
