@@ -5,41 +5,59 @@ on:
     branches: ['**']
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   scaffold:
-    # Reference scaffold + resolved package versions (artifact only; nothing is committed by CI).
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-      - run: flutter --version
-      - name: flutter create (reference scaffold)
-        run: |
-          flutter create --org com.byajbook --platforms android --project-name byaj_book /tmp/scaffold
-          cd /tmp/scaffold
-          flutter pub add drift sqlite3_flutter_libs path_provider flutter_riverpod intl pdf printing share_plus url_launcher local_auth flutter_secure_storage file_picker
-          flutter pub add dev:drift_dev dev:build_runner
-          rm -rf build .dart_tool
-      - uses: actions/upload-artifact@v4
-        with:
-          name: scaffold
-          path: /tmp/scaffold
-          include-hidden-files: true
-
-  build:
+    # One-time: if android/ is missing, run `flutter create` and commit the scaffold back to this branch.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check scaffold
+        id: chk
+        run: if [ -d android ]; then echo "need=false" >> "$GITHUB_OUTPUT"; else echo "need=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: subosito/flutter-action@v2
+        if: steps.chk.outputs.need == 'true'
+        with:
+          channel: stable
+          cache: true
+      - name: flutter create + commit
+        if: steps.chk.outputs.need == 'true'
+        run: |
+          set -e
+          flutter --version
+          flutter create --org com.byajbook --platforms android --project-name byaj_book /tmp/scaffold
+          cp -r /tmp/scaffold/android ./android
+          cp -n /tmp/scaffold/.metadata ./.metadata || true
+          [ -f analysis_options.yaml ] || cp /tmp/scaffold/analysis_options.yaml .
+          [ -f .gitignore ] || cp /tmp/scaffold/.gitignore .
+          if [ ! -f pubspec.yaml ]; then
+            cp /tmp/scaffold/pubspec.yaml .
+            mkdir -p lib && [ -f lib/main.dart ] || cp /tmp/scaffold/lib/main.dart lib/main.dart
+            flutter pub add drift sqlite3_flutter_libs path_provider flutter_riverpod intl pdf printing share_plus url_launcher local_auth flutter_secure_storage file_picker
+            flutter pub add dev:drift_dev dev:build_runner
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: flutter create scaffold (android) [skip ci]"
+          git push
+
+  build:
+    needs: scaffold
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - name: Check project exists
         id: proj
-        run: |
-          if [ -f pubspec.yaml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+        run: if [ -f pubspec.yaml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/setup-java@v4
         if: steps.proj.outputs.exists == 'true'
         with:
@@ -50,37 +68,85 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: flutter pub get
+      - name: pub get + codegen
+        id: gen
         if: steps.proj.outputs.exists == 'true'
-        run: flutter --version && flutter pub get
-      - name: build_runner (drift codegen)
-        if: steps.proj.outputs.exists == 'true'
-        run: dart run build_runner build --delete-conflicting-outputs
+        run: |
+          set -o pipefail
+          mkdir -p ci
+          flutter --version 2>&1 | tee ci/version.txt
+          (flutter pub get && dart run build_runner build --delete-conflicting-outputs) 2>&1 | tee ci/gen.txt
       - name: flutter analyze
-        if: steps.proj.outputs.exists == 'true'
-        run: flutter analyze
+        id: analyze
+        if: steps.proj.outputs.exists == 'true' && steps.gen.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          flutter analyze 2>&1 | tee ci/analyze.txt
       - name: flutter test
-        if: steps.proj.outputs.exists == 'true' && always()
-        run: flutter test --reporter expanded
-      - name: INTERNET permission check
-        if: steps.proj.outputs.exists == 'true' && hashFiles('android/app/src/main/AndroidManifest.xml') != ''
+        id: test
+        if: steps.proj.outputs.exists == 'true' && steps.gen.outcome == 'success'
+        continue-on-error: true
         run: |
-          if grep -rn "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then
-            echo "INTERNET permission found in main manifest"; exit 1
-          fi
-          echo "OK: no INTERNET permission in main manifest"
+          set -o pipefail
+          if [ -d test ]; then flutter test --reporter expanded 2>&1 | tee ci/test.txt; else echo "no test dir" | tee ci/test.txt; fi
+      - name: INTERNET permission check (source manifests)
+        id: perm
+        if: steps.proj.outputs.exists == 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          {
+            if grep -rn "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then
+              echo "FAIL: INTERNET permission in main manifest"; exit 1
+            fi
+            echo "OK: android/app/src/main/AndroidManifest.xml has no INTERNET permission"
+          } 2>&1 | tee ci/perm.txt
       - name: flutter build apk --release
-        if: steps.proj.outputs.exists == 'true' && hashFiles('android/app/build.gradle*') != ''
-        run: flutter build apk --release
-      - name: Verify merged release manifest has no INTERNET
-        if: steps.proj.outputs.exists == 'true' && hashFiles('android/app/build.gradle*') != ''
+        id: apk
+        if: steps.proj.outputs.exists == 'true' && steps.gen.outcome == 'success' && vars.SKIP_APK != 'true'
+        continue-on-error: true
         run: |
-          M=$(find build/app/intermediates -path "*release*" -name AndroidManifest.xml | grep -i merged | head -1)
-          echo "merged manifest: $M"
-          if grep -n "android.permission.INTERNET" "$M"; then echo "INTERNET present in merged release manifest"; exit 1; fi
-          echo "OK: merged release manifest has no INTERNET permission"
+          set -o pipefail
+          flutter build apk --release 2>&1 | tee ci/apk.txt
+          M=$(find build/app/intermediates -path "*elease*" -name AndroidManifest.xml | grep -i merged | head -1)
+          echo "merged release manifest: $M" | tee -a ci/apk.txt
+          if grep -n "android.permission" "$M" | tee -a ci/apk.txt | grep -q "android.permission.INTERNET"; then
+            echo "FAIL: INTERNET present in merged release manifest" | tee -a ci/apk.txt; exit 1
+          fi
+          echo "OK: merged release manifest has no INTERNET permission" | tee -a ci/apk.txt
+          ls -la build/app/outputs/flutter-apk/ | tee -a ci/apk.txt
+          sha256sum build/app/outputs/flutter-apk/app-release.apk | tee -a ci/apk.txt
       - uses: actions/upload-artifact@v4
-        if: steps.proj.outputs.exists == 'true' && hashFiles('build/app/outputs/flutter-apk/app-release.apk') != ''
+        if: steps.apk.outcome == 'success'
         with:
           name: app-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+      - name: Post results as commit comment
+        if: always() && steps.proj.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sec() { # title file maxbytes
+            echo "### $1"; echo '```'
+            if [ -f "$2" ]; then
+              sz=$(wc -c < "$2"); if [ "$sz" -gt "$3" ]; then echo "...(truncated, showing last $3 bytes)"; tail -c "$3" "$2"; else cat "$2"; fi
+            else echo "(not run)"; fi
+            echo '```'
+          }
+          {
+            echo "## CI results for ${GITHUB_SHA::7} (run ${GITHUB_RUN_ID})"
+            echo "gen=${{ steps.gen.outcome }} analyze=${{ steps.analyze.outcome }} test=${{ steps.test.outcome }} perm=${{ steps.perm.outcome }} apk=${{ steps.apk.outcome }}"
+            sec "flutter --version" ci/version.txt 1500
+            sec "codegen (tail)" ci/gen.txt 3000
+            sec "flutter analyze" ci/analyze.txt 12000
+            sec "flutter test" ci/test.txt 38000
+            sec "manifest check" ci/perm.txt 500
+            sec "flutter build apk --release (tail)" ci/apk.txt 4000
+          } > report.md
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@report.md > /dev/null
+      - name: Fail if any check failed
+        if: always() && steps.proj.outputs.exists == 'true'
+        run: |
+          for o in "${{ steps.gen.outcome }}" "${{ steps.analyze.outcome }}" "${{ steps.test.outcome }}" "${{ steps.perm.outcome }}"; do [ "$o" = "success" ] || exit 1; done
+          [ "${{ steps.apk.outcome }}" = "failure" ] && exit 1 || true
